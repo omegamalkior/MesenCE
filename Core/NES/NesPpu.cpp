@@ -768,6 +768,10 @@ template<class T> void NesPpu<T>::LoadSprite(uint8_t spriteY, uint8_t tileIndex,
 		((T*)this)->StoreSpriteInformation(horizontalMirror, verticalMirror, tileAddr, rangeResult, info); //Used by HD packs
 
 		if(!extraSprite) {
+			if(spriteX >= 241 && _spriteIndex < 8 && _scanline >= -1 && _scanline < 239 && NesPanorama::Current().side) {
+				NesPanorama::Current().sprites[_scanline+1].live[_spriteIndex] =
+					{tileAddr, spriteX, attributes, info.LowByte, info.HighByte, 0, 0};
+			}
 			_spriteShifterList[_spriteIndex] = (((uint16_t)spriteX + 1) << 4) | _spriteIndex;
 
 			//Clear expired flag to indicate that the counter was reloaded
@@ -915,6 +919,9 @@ template<class T> uint8_t NesPpu<T>::GetPixelColor()
 				}
 
 				if(_emulatorSpritesEnabled && (backgroundColor == 0 || !_spriteTiles[spriteIndex].BackgroundPriority)) {
+					if(_cycle >= 242 && _cycle <= 256 && NesPanorama::Current().side) {
+						NesPanorama::Current().VisibleDot(_scanline, spriteIndex, _cycle - 1);
+					}
 					//Check sprite priority
 					return _spriteTiles[spriteIndex].PaletteOffset + spriteColor;
 				}

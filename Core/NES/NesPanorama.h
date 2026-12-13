@@ -106,7 +106,65 @@ struct Frame {
         coverage[3] = (l < side+shift ? l : side+shift) + (r < side-shift ? r : side-shift);
     }
 
+    // The NES gives us no positions for absent sprites or negative X.
+    // Extend only live foreground rows crossing x=255, and only dots
+    // previously won by that same pattern inside the native image.
+    struct SpriteRow {
+        uint16_t address;
+        uint8_t x, attr, lo, hi, seen, clipped;
+        uint8_t ink(int bit) const {
+            return ((lo >> (7-bit)) & 1) | (((hi >> (7-bit)) & 1) << 1);
+        }
+    };
+    struct SpriteEdge {
+        SpriteRow live[8], previous[8];
+        void Begin() {
+            std::memcpy(previous, live, sizeof live);
+            std::memset(live, 0, sizeof live);
+        }
+        void Paint(uint32_t* native, int room) {
+            unsigned occupied = 0;
+            for(auto& row : live) {
+                if(row.x < 249) continue;
+                unsigned blocked = occupied;
+                for(int i = 256-row.x; i < 8; ++i)
+                    if(row.ink(i)) occupied |= 1u << (row.x+i-256);
+                if(!row.seen || (row.attr & 0x20)) continue;
+                const SpriteRow* match = nullptr;
+                for(auto& old : previous) {
+                    if(!old.seen || row.x < old.x || row.x-old.x > 8 ||
+                       row.address != old.address || row.attr != old.attr ||
+                       row.lo != old.lo || row.hi != old.hi) continue;
+                    if(match) { match = nullptr; break; }
+                    match = &old;
+                }
+                if(!match) continue;
+                // Sample this frame's actual native output. Never reuse a
+                // cached color or expose a color absent from this live row.
+                for(int i = 256-row.x; i < 8; ++i) {
+                    int dx = row.x+i-256;
+                    if(dx >= room || (blocked & (1u << dx)) ||
+                       !((match->seen | match->clipped) & (1u << i))) continue;
+                    for(int j = 0; row.x+j < 256; ++j) {
+                        if((row.seen & (1u << j)) && row.ink(i) == row.ink(j)) {
+                            native[256+dx] = native[row.x+j];
+                            row.clipped |= 1u << i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } sprites[240] = {};
+
+    void VisibleDot(unsigned y, unsigned slot, unsigned x) {
+        if(y >= 240 || slot >= 8) return;
+        auto& row = sprites[y].live[slot];
+        if(x - row.x < 8) row.seen |= 1u << (x - row.x);
+    }
+
     void ResetHistory() {
+        std::memset(sprites, 0, sizeof sprites);
         shift = lastStep = 0;
         for(auto& w : witness) w.Reset();
         for(auto& line : lines) line = Strip{};
@@ -128,6 +186,7 @@ struct Frame {
     void Line(int y, unsigned v, unsigned fineX, unsigned pattern,
               bool enabled, const uint8_t* pal, unsigned mask,
               unsigned emphasis, Read peek, unsigned hidden = 0) {
+        if(side && y >= -1 && y < 239) sprites[y+1].Begin();
         if(!side || y < 0 || y >= 240) return;
         const int span = side + Pad;
         auto& proof = witness[y];
@@ -250,6 +309,7 @@ struct Frame {
                 }
                 native[dx < 0 ? dx : 256 + dx] = color | 0xff000000u;
             }
+            sprites[y].Paint(native, canvas - shift);
         }
         return true;
     }
