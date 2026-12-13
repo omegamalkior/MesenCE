@@ -4,6 +4,7 @@
 
 #include "NES/NesPpu.h"
 #include "NES/MegaWide.h"
+#include "NES/NesPanorama.h"
 #include "NES/NesCpu.h"
 #include "NES/APU/NesApu.h"
 #include "NES/NesMemoryManager.h"
@@ -1441,6 +1442,13 @@ template<class T> void NesPpu<T>::ProcessScanlineFirstCycle()
 	}
 
 	MegaWide::OnScanline(this);
+	if(NesPanorama::Current().side && _mapper) {
+		NesPanorama::Current().Line(_scanline, _videoRamAddr, _xScroll,
+			_control.BackgroundPatternAddr, _mask.BackgroundEnabled, _paletteRam,
+			_paletteRamMask, _intensifyColorBits, [this](uint16_t addr) {
+				return _mapper->DebugReadVram(addr, true);
+			}, _minimumDrawBgCycle == 8 ? 8u : 0u);
+	}
 
 	UpdateApuStatus();
 

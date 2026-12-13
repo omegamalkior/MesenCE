@@ -27,6 +27,7 @@
 
 #include "../Core/NES/NesConsole.h"
 #include "../Core/NES/MegaWide.h"
+#include "../Core/NES/NesPanorama.h"
 #include "../Core/NES/NesDefaultVideoFilter.h"
 #include "../Core/SNES/SnesConsole.h"
 #include "../Core/Gameboy/Gameboy.h"
@@ -356,7 +357,8 @@ static std::unique_ptr<LibretroAudioDevice> _audioDevice;
 static constexpr const char* MesenNtscFilter = "mesen_ntsc_filter";
 static constexpr const char* MesenPalette = "mesen_palette";
 static constexpr const char* MesenSpriteLimit = "mesen_sprite_limit";
-static constexpr const char* MesenMwAspect = "mesen_megaman_wide_aspect";
+static constexpr const char* MesenPanorama = "mesen_nes_panorama";
+	static constexpr const char* MesenMwAspect = "mesen_megaman_wide_aspect";
 static constexpr const char* MesenMwPixels = "mesen_megaman_wide_pixels";
 static constexpr const char* MesenMwFill = "mesen_megaman_wide_fill";
 static constexpr const char* MesenMwEnemies = "mesen_megaman_wide_enemies";
@@ -991,6 +993,9 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 			{ MesenSpriteLimit, "Enhancements - Sprite Limit", "Sprite Limit", "8-sprite scanline limit", NULL, "enhancements",
 				{{ "normal", "Normal" }, { "adaptive", "Adaptive" }, { "off", "Off" }, { NULL, NULL }},
 				"normal" },
+			{ MesenPanorama, "Enhancements - NES Widescreen (experimental)", "NES Widescreen (experimental)", "Auto matches display shape. Full native NES picture with verified background at the sides and black elsewhere. No extra sprites. Original disables wide rendering.", NULL, "enhancements",
+				{{ "auto", "Auto (match display)" }, { "off", "Original" }, { "16:9", "16:9" }, { "16:10", "16:10" }, { "21:9", "21:9" }, { "32:9", "32:9" }, { NULL, NULL }},
+				"auto" },
 			{ MesenMwAspect, "Enhancements - Mega Man 1 Widescreen", "Mega Man 1 Widescreen", "Real widescreen for Mega Man 1 (and hacks using its engine): extra level is drawn left and right instead of stretching. Auto follows the display.", NULL, "enhancements",
 				{{ "auto", "Auto (match my screen)" }, { "16:9", "16:9" }, { "21:9 (2560x1080)", "21:9 (2560x1080)" }, { "21:9 (3440x1440)", "21:9 (3440x1440)" }, { "32:9", "32:9" }, { "16:10", "16:10" }, { "off", "Off (4:3)" }, { NULL, NULL }},
 				"auto" },
@@ -1183,6 +1188,7 @@ void libretro_probe_inputs(const char* tag)
 
 	RETRO_API void retro_reset()
 	{
+		NesPanorama::Current().ResetHistory();
 		// Reset signature changed — call parameterless Reset if available
 		_console->Reset();
 	}
@@ -1256,6 +1262,7 @@ void libretro_probe_inputs(const char* tag)
 	}
 
 	// ---- Mega Man 1 widescreen -------------------------------------------------------------
+	static int _panoramaMode = -1;
 	static int _mwAspectMode = 0;      // 0 auto, 1..5 fixed, 6 off
 	static bool _mwSquare = true;
 	static int _mwFill = 1;
@@ -1330,6 +1337,17 @@ void libretro_probe_inputs(const char* tag)
 
 	static void mw_apply()
 	{
+		if(_console && _console->GetConsoleType() != ConsoleType::Nes) {
+			NesPanorama::Current().Configure(0);
+			return;
+		}
+		bool special = MegaWide::IsGameSupported();
+		if(_panoramaMode < 0 && !_mwAutoAspect) _mwAutoAspect = mw_screen_aspect(true);
+		NesPanorama::Current().Configure(NesPanorama::Side(_panoramaMode, _mwAutoAspect, special, _mwAspectMode));
+		if(!NesPanorama::UseLegacy(_panoramaMode, special, _mwAspectMode)) {
+			MegaWide::SetOptions(0, 0, false);
+			return;
+		}
 		static const int aspects[7] = { 0, 1778, 2370, 2389, 3556, 1600, 0 };
 		int margin = 0;
 		if(_mwAspectMode != 6) {
@@ -1348,6 +1366,8 @@ void libretro_probe_inputs(const char* tag)
 	static void mw_read_options()
 	{
 		struct retro_variable var = { };
+		_panoramaMode = NesPanorama::Mode(readVariable(MesenPanorama, var) ? var.value : nullptr);
+		_mwAspectMode = 0;
 		if(readVariable(MesenMwAspect, var)) {
 			string v = var.value;
 			_mwAspectMode = v == "16:9" ? 1 : v == "21:9 (2560x1080)" ? 2 : v == "21:9 (3440x1440)" ? 3 : v == "32:9" ? 4 : v == "16:10" ? 5 : v == "off" ? 6 : 0;
@@ -1360,7 +1380,13 @@ void libretro_probe_inputs(const char* tag)
 
 	static bool mw_active_width(uint32_t& width, float& aspect)
 	{
-		if(!_console || _console->GetConsoleType() != ConsoleType::Nes || !MegaWide::IsGameSupported()) return false;
+		if(!_console || _console->GetConsoleType() != ConsoleType::Nes) return false;
+		if(NesPanorama::Current().side) {
+			width = 256 + 2 * NesPanorama::Current().canvas;
+			aspect = (float)width / 240.0f;
+			return true;
+		}
+		if(!MegaWide::IsGameSupported()) return false;
 		int w = MegaWide::GetWidth();
 		if(w <= 256) return false;
 		width = (uint32_t)w;
@@ -1371,7 +1397,7 @@ void libretro_probe_inputs(const char* tag)
 	// called once per frame: follow the display in Auto mode and tell the frontend when the width changes
 	static void mw_frame_tick()
 	{
-		if(_mwAspectMode == 0) {
+		if(_panoramaMode < 0) {
 			static int pollCount = 0, cand = 0, candCount = 0;
 			if(++pollCount >= 30) {
 				pollCount = 0;
@@ -1384,16 +1410,30 @@ void libretro_probe_inputs(const char* tag)
 				}
 			}
 		}
-		uint32_t w = 0; float ar = 0;
-		if(!mw_active_width(w, ar)) { w = 0; ar = 0; }
-		if(w != _mwLastWidth || ar != _mwLastAspect) {
-			_mwLastWidth = w; _mwLastAspect = ar;
-			retro_system_av_info avInfo = {};
-			retro_get_system_av_info(&avInfo);
-			_lastReportedWidth = avInfo.geometry.base_width;
-			_lastReportedHeight = avInfo.geometry.base_height;
-			env_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &avInfo);
+	}
+
+	static void mw_report_frame(unsigned width, unsigned height)
+	{
+		uint32_t w = 0;
+		float ar = 0;
+		if(!mw_active_width(w, ar) || w != width || height != 240) {
+			w = 0;
+			ar = 0;
 		}
+		if(w == _mwLastWidth && ar == _mwLastAspect &&
+			width == _lastReportedWidth && height == _lastReportedHeight) return;
+
+		// The decoder can still describe the previous frame at startup.
+		retro_system_av_info av = {};
+		retro_get_system_av_info(&av);
+		av.geometry.base_width = width;
+		av.geometry.base_height = height;
+		if(w) av.geometry.aspect_ratio = ar;
+		env_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av.geometry);
+		_mwLastWidth = w;
+		_mwLastAspect = ar;
+		_lastReportedWidth = width;
+		_lastReportedHeight = height;
 	}
 
 	void update_settings()
@@ -2032,6 +2072,8 @@ void libretro_probe_inputs(const char* tag)
 			consoleIf->RunFrame();
 			// Allow emulator to run pre-frame hooks (UI, stats, etc.)
 			_emu->OnBeforeSendFrame();
+			// Poll the display before composition.
+			if(consoleIf->GetConsoleType() == ConsoleType::Nes) mw_frame_tick();
 
 			// Get the PPU frame (core provides a 16-bit PPU buffer containing
 			// palette indices/intensity bits). Use the emulator's video filter
@@ -2048,14 +2090,17 @@ void libretro_probe_inputs(const char* tag)
 				FrameInfo outInfo = filter->SendFrame((uint16_t*)frame.FrameBuffer, _emu->GetFrameCount(), _emu->GetFrameCount() & 0x01, nullptr, false);
 
 				uint32_t* src = filter->GetOutputBuffer();
-				// Mega Man 1 widescreen: add the side areas around the finished 4:3 picture
-				if(src && consoleIf->GetConsoleType() == ConsoleType::Nes && MegaWide::IsGameSupported() && MegaWide::GetWidth() > 256) {
+				// Both paths require an unscaled NES frame.
+				if(src && consoleIf->GetConsoleType() == ConsoleType::Nes && (NesPanorama::Current().side || (MegaWide::IsGameSupported() && MegaWide::GetWidth() > 256))) {
 					static std::vector<uint32_t> mwFrame;
 					uint32_t mwPalette[512];
 					NesConfig mwCfg = _emu->GetSettings()->GetNesConfig();
 					NesDefaultVideoFilter::GetFullPalette(mwPalette, mwCfg, PpuModel::Ppu2C02);
 					uint32_t mwWidth = 0;
-					if(MegaWide::Compose(src, outInfo.Width, outInfo.Height, mwPalette, mwFrame, mwWidth)) {
+					bool composed = NesPanorama::Current().side
+						? NesPanorama::Current().Compose(src, outInfo.Width, outInfo.Height, mwPalette, mwFrame, mwWidth)
+						: MegaWide::Compose(src, outInfo.Width, outInfo.Height, mwPalette, mwFrame, mwWidth);
+					if(composed) {
 						src = mwFrame.data();
 						outInfo.Width = mwWidth;
 					}
@@ -2102,12 +2147,12 @@ void libretro_probe_inputs(const char* tag)
 						std::copy(src, src + pixels, _videoFrameBuffer.begin());
 					}
 
+					if(consoleIf->GetConsoleType() == ConsoleType::Nes) mw_report_frame(outW, outH);
 					_videoRefresh(_videoFrameBuffer.data(), outW, outH, outW * 4);
 				}
 			}
 		}
 
-		mw_frame_tick();
 
 		if(updated) {
 			// Only update geometry if something changed or if flag is set
@@ -2155,6 +2200,7 @@ void libretro_probe_inputs(const char* tag)
 
 	RETRO_API bool retro_unserialize(const void *data, size_t size)
 	{
+		NesPanorama::Current().ResetHistory();
 		if(!_emu) return false;
 		try {
 			std::string in((const char*)data, size);
@@ -2823,6 +2869,7 @@ void libretro_probe_inputs(const char* tag)
 			// Use the generic IConsole interface to support all system types
 			auto consoleIf = _emu->GetConsole();
 			_console = consoleIf;
+			mw_apply();
 
 			// Disable frame blending for libretro - we want raw frames
 			// Post-processing should happen in the frontend
@@ -3201,6 +3248,10 @@ void libretro_probe_inputs(const char* tag)
 
 	RETRO_API void retro_unload_game()
 	{
+		NesPanorama::Current().Configure(0);
+		_mwLastWidth = 0;
+		_mwLastAspect = 0;
+		_mwAutoAspect = 0;
 	}
 
 	RETRO_API unsigned retro_get_region()
@@ -3312,7 +3363,7 @@ void libretro_probe_inputs(const char* tag)
 		info->geometry.base_width = width;
 		info->geometry.base_height = height;
 		// TODO/FIXME: set these to something bigger when HD packs are implemented
-		info->geometry.max_width = 768;//256 * 8 * 4; // generous max (8x scale + 4x HD); 768 = widest Mega Man widescreen frame
+		info->geometry.max_width = (!_console || _console->GetConsoleType() == ConsoleType::Nes) ? NesPanorama::MaxCanvas : 768;
 		info->geometry.max_height = 480;//240 * 8 * 4;
 		float system_ar;
 		if(_console) {
