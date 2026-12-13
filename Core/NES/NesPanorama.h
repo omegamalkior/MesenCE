@@ -112,6 +112,10 @@ struct Frame {
     struct SpriteRow {
         uint16_t address;
         uint8_t x, attr, lo, hi, seen, clipped;
+        bool SamePattern(const SpriteRow& other) const {
+            return address == other.address && attr == other.attr &&
+                   lo == other.lo && hi == other.hi;
+        }
         uint8_t ink(int bit) const {
             return ((lo >> (7-bit)) & 1) | (((hi >> (7-bit)) & 1) << 1);
         }
@@ -133,10 +137,19 @@ struct Frame {
                 const SpriteRow* match = nullptr;
                 for(auto& old : previous) {
                     if(!old.seen || row.x < old.x || row.x-old.x > 8 ||
-                       row.address != old.address || row.attr != old.attr ||
-                       row.lo != old.lo || row.hi != old.hi) continue;
+                       !row.SamePattern(old)) continue;
                     if(match) { match = nullptr; break; }
                     match = &old;
+                }
+                if(!match) continue;
+                // A second live copy can claim the same history, even if
+                // only one of the copies reaches the edge. Reject both.
+                for(const auto& other : live) {
+                    if(&other != &row && other.x + 8 >= match->x &&
+                       other.x <= match->x + 8 && row.SamePattern(other)) {
+                        match = nullptr;
+                        break;
+                    }
                 }
                 if(!match) continue;
                 // Sample this frame's actual native output. Never reuse a
