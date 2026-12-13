@@ -136,7 +136,11 @@ struct Frame {
                 if(!row.seen || (row.attr & 0x20)) continue;
                 const SpriteRow* match = nullptr;
                 for(auto& old : previous) {
-                    if(!old.seen || row.x < old.x || row.x-old.x > 8 ||
+                    // A returning row may carry its own clipped dots back
+                    // across the seam. Require a shared native dot and
+                    // never start a new extension on inward motion.
+                    if(row.x < old.x && (!old.clipped || !(old.seen & row.seen))) continue;
+                    if(!old.seen || row.x-old.x > 8 ||
                        !row.SamePattern(old)) continue;
                     if(match) { match = nullptr; break; }
                     match = &old;
