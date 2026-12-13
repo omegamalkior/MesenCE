@@ -110,10 +110,13 @@ struct Frame {
     // Extend only live foreground rows crossing x=255, and only dots
     // previously won by that same pattern inside the native image.
     struct SpriteRow {
+        uint32_t source;
         uint16_t address;
+        uint8_t memoryType;
         uint8_t x, attr, lo, hi, seen, clipped;
         bool SamePattern(const SpriteRow& other) const {
-            return address == other.address && attr == other.attr &&
+            return source == other.source && memoryType == other.memoryType &&
+                   address == other.address && attr == other.attr &&
                    lo == other.lo && hi == other.hi;
         }
         uint8_t ink(int bit) const {
@@ -122,25 +125,34 @@ struct Frame {
     };
     struct SpriteEdge {
         SpriteRow live[8], previous[8];
+        uint8_t active, history; // one past the highest occupied slot
         void Begin() {
-            std::memcpy(previous, live, sizeof live);
-            std::memset(live, 0, sizeof live);
+            // Empty lines expire immediately, without copying two empty arrays.
+            history = active;
+            if(active) {
+                std::memcpy(previous, live, active * sizeof(SpriteRow));
+                std::memset(live, 0, active * sizeof(SpriteRow));
+                active = 0;
+            }
         }
         void Paint(uint32_t* native, int room) {
+            if(!active || !history) return;
             unsigned occupied = 0;
-            for(auto& row : live) {
+            for(unsigned slot = 0; slot < active; ++slot) {
+                auto& row = live[slot];
                 if(row.x < 249) continue;
                 unsigned blocked = occupied;
                 for(int i = 256-row.x; i < 8; ++i)
                     if(row.ink(i)) occupied |= 1u << (row.x+i-256);
                 if(!row.seen || (row.attr & 0x20)) continue;
                 const SpriteRow* match = nullptr;
-                for(auto& old : previous) {
+                for(unsigned i = 0; i < history; ++i) {
+                    const auto& old = previous[i];
                     // A returning row may carry its own clipped dots back
                     // across the seam. Require a shared native dot and
                     // never start a new extension on inward motion.
                     if(row.x < old.x && (!old.clipped || !(old.seen & row.seen))) continue;
-                    if(!old.seen || row.x-old.x > 8 ||
+                    if(!old.seen || row.source == UINT32_MAX || row.x-old.x > 8 ||
                        !row.SamePattern(old)) continue;
                     if(match) { match = nullptr; break; }
                     match = &old;
@@ -148,7 +160,8 @@ struct Frame {
                 if(!match) continue;
                 // A second live copy can claim the same history, even if
                 // only one of the copies reaches the edge. Reject both.
-                for(const auto& other : live) {
+                for(unsigned i = 0; i < active; ++i) {
+                    const auto& other = live[i];
                     if(&other != &row && other.x + 8 >= match->x &&
                        other.x <= match->x + 8 && row.SamePattern(other)) {
                         match = nullptr;

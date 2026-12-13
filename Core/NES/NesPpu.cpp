@@ -769,8 +769,13 @@ template<class T> void NesPpu<T>::LoadSprite(uint8_t spriteY, uint8_t tileIndex,
 
 		if(!extraSprite) {
 			if(spriteX >= 241 && _spriteIndex < 8 && _scanline >= -1 && _scanline < 239 && NesPanorama::Current().side) {
-				NesPanorama::Current().sprites[_scanline+1].live[_spriteIndex] =
-					{tileAddr, spriteX, attributes, info.LowByte, info.HighByte, 0, 0};
+				// Virtual tile addresses and bytes can repeat across CHR banks.
+				// Resolve the mapping without issuing another PPU read.
+				auto mapped = _mapper->GetPpuAbsoluteAddress(tileAddr);
+				auto& edge = NesPanorama::Current().sprites[_scanline+1];
+				if(edge.active <= _spriteIndex) edge.active = _spriteIndex + 1;
+				edge.live[_spriteIndex] = {uint32_t(mapped.Address), tileAddr, uint8_t(mapped.Type),
+					spriteX, attributes, info.LowByte, info.HighByte, 0, 0};
 			}
 			_spriteShifterList[_spriteIndex] = (((uint16_t)spriteX + 1) << 4) | _spriteIndex;
 
