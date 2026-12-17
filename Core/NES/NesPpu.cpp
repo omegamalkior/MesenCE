@@ -775,7 +775,8 @@ template<class T> void NesPpu<T>::LoadSprite(uint8_t spriteY, uint8_t tileIndex,
 				auto& edge = NesPanorama::Current().sprites[_scanline+1];
 				if(edge.active <= _spriteIndex) edge.active = _spriteIndex + 1;
 				edge.live[_spriteIndex] = {uint32_t(mapped.Address), tileAddr, uint8_t(mapped.Type),
-					spriteX, attributes, info.LowByte, info.HighByte, 0, 0};
+					spriteX, attributes, info.LowByte, info.HighByte, 0, 0,
+					spriteY, spriteSizeMask, NesPanorama::Current().owners[_spriteIndex]};
 			}
 			_spriteShifterList[_spriteIndex] = (((uint16_t)spriteX + 1) << 4) | _spriteIndex;
 
@@ -1195,6 +1196,10 @@ template<class T> void NesPpu<T>::ProcessSpriteEvaluation()
 							//Done copying all 4 bytes
 							_spriteInRange = false;
 							_lastVisibleSpriteAddr = (spriteAddrH - 1) * 4;
+							// Only tag complete, aligned edge entries. No extra OAM reads.
+							if(_oamCopybuffer >= 241 && !spriteAddrL && NesPanorama::Current().side) {
+								NesPanorama::Current().owners[(_secondaryOamAddr - 1) >> 2] = _spriteRamAddr >> 2;
+							}
 
 							if(spriteAddrL != 0) {
 								//Normally, if the sprite eval started on a non-multiple-of-4 address, it would

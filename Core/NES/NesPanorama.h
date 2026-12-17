@@ -114,9 +114,10 @@ struct Frame {
         uint16_t address;
         uint8_t memoryType;
         uint8_t x, attr, lo, hi, seen, clipped;
+        uint8_t top, heightMask, owner;
         bool SamePattern(const SpriteRow& other) const {
             return source == other.source && memoryType == other.memoryType &&
-                   address == other.address && attr == other.attr &&
+                   address == other.address && attr == other.attr && heightMask == other.heightMask &&
                    lo == other.lo && hi == other.hi;
         }
         uint8_t ink(int bit) const {
@@ -135,8 +136,43 @@ struct Frame {
                 active = 0;
             }
         }
-        void Paint(uint32_t* native, int room) {
-            if(!active || !history) return;
+        // Only one copy may account for a row. Match the same part of
+        // the sprite in the immediately preceding frame, not the same
+        // screen y. Never project the position of an absent sprite.
+        static constexpr int MaxRise = 3;
+        const SpriteRow* Match(const SpriteRow& row, int y) const {
+            if(row.source == UINT32_MAX) return nullptr;
+            const SpriteRow* match = nullptr;
+            for(int d = std::max(-MaxRise, 1-y); d <= std::min(MaxRise, 239-y); ++d) {
+                const auto& line = this[d];
+                const int top = row.top + d;
+                for(unsigned i = 0; i < line.history; ++i) {
+                    const auto& old = line.previous[i];
+                    if(!old.seen || old.top != top || row.x - old.x > 8 ||
+                       !row.SamePattern(old)) continue;
+                    if(row.x < old.x && (!old.clipped || !(old.seen & row.seen))) continue;
+                    // A change of scanline needs evidence of the same
+                    // primary OAM entry and a shared native winning dot.
+                    if(d && (row.owner >= 64 || old.owner != row.owner ||
+                             !(old.seen & row.seen))) continue;
+                    if(match) return nullptr;
+                    match = &old;
+                }
+            }
+            if(!match) return nullptr;
+            for(int d = std::max(-MaxRise, 1-y); d <= std::min(MaxRise, 239-y); ++d) {
+                const auto& line = this[d];
+                for(unsigned i = 0; i < line.active; ++i) {
+                    const auto& other = line.live[i];
+                    if(&other != &row && other.top == row.top + d &&
+                       other.x + 8 >= match->x && other.x <= match->x + 8 &&
+                       row.SamePattern(other)) return nullptr;
+                }
+            }
+            return match;
+        }
+        void Paint(uint32_t* native, int room, int y) {
+            if(!active || !y || !room) return;
             unsigned occupied = 0;
             for(unsigned slot = 0; slot < active; ++slot) {
                 auto& row = live[slot];
@@ -145,29 +181,7 @@ struct Frame {
                 for(int i = 256-row.x; i < 8; ++i)
                     if(row.ink(i)) occupied |= 1u << (row.x+i-256);
                 if(!row.seen || (row.attr & 0x20)) continue;
-                const SpriteRow* match = nullptr;
-                for(unsigned i = 0; i < history; ++i) {
-                    const auto& old = previous[i];
-                    // A returning row may carry its own clipped dots back
-                    // across the seam. Require a shared native dot and
-                    // never start a new extension on inward motion.
-                    if(row.x < old.x && (!old.clipped || !(old.seen & row.seen))) continue;
-                    if(!old.seen || row.source == UINT32_MAX || row.x-old.x > 8 ||
-                       !row.SamePattern(old)) continue;
-                    if(match) { match = nullptr; break; }
-                    match = &old;
-                }
-                if(!match) continue;
-                // A second live copy can claim the same history, even if
-                // only one of the copies reaches the edge. Reject both.
-                for(unsigned i = 0; i < active; ++i) {
-                    const auto& other = live[i];
-                    if(&other != &row && other.x + 8 >= match->x &&
-                       other.x <= match->x + 8 && row.SamePattern(other)) {
-                        match = nullptr;
-                        break;
-                    }
-                }
+                const SpriteRow* match = Match(row, y);
                 if(!match) continue;
                 // Sample this frame's actual native output. Never reuse a
                 // cached color or expose a color absent from this live row.
@@ -187,6 +201,9 @@ struct Frame {
         }
     } sprites[240] = {};
 
+    // Evaluation order in secondary OAM can vary between rows.
+    uint8_t owners[8] = {};
+
     void VisibleDot(unsigned y, unsigned slot, unsigned x) {
         if(y >= 240 || slot >= 8) return;
         auto& row = sprites[y].live[slot];
@@ -195,6 +212,7 @@ struct Frame {
 
     void ResetHistory() {
         std::memset(sprites, 0, sizeof sprites);
+        std::memset(owners, 0xff, sizeof owners);
         shift = lastStep = 0;
         for(auto& w : witness) w.Reset();
         for(auto& line : lines) line = Strip{};
@@ -216,7 +234,10 @@ struct Frame {
     void Line(int y, unsigned v, unsigned fineX, unsigned pattern,
               bool enabled, const uint8_t* pal, unsigned mask,
               unsigned emphasis, Read peek, unsigned hidden = 0) {
-        if(side && y >= -1 && y < 239) sprites[y+1].Begin();
+        if(side && y >= -1 && y < 239) {
+            sprites[y+1].Begin();
+            std::memset(owners, 0xff, sizeof owners);
+        }
         if(!side || y < 0 || y >= 240) return;
         const int span = side + Pad;
         auto& proof = witness[y];
@@ -339,7 +360,7 @@ struct Frame {
                 }
                 native[dx < 0 ? dx : 256 + dx] = color | 0xff000000u;
             }
-            sprites[y].Paint(native, canvas - shift);
+            sprites[y].Paint(native, canvas - shift, y);
         }
         return true;
     }
