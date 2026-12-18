@@ -86,6 +86,8 @@ static string _mesenVersion = "";
 static int32_t _saveStateSize = -1;
 static bool _shiftButtonsClockwise = false;
 static int32_t _audioSampleRate = 44100;
+static bool _sortSavesBySystem = false;
+static bool _sortSavesInitialized = false;
 
 //Include game database as a byte array (representing the MesenDB.txt file)
 #include "MesenDB.inc"
@@ -94,6 +96,7 @@ static std::unique_ptr<Emulator> _emu;
 // shared_ptr to the console (IConsole interface, may be null until emulator initialized)
 // Supports all console types: NES, SNES, Gameboy, GBA, PC Engine, SMS, Wonderswan
 static std::shared_ptr<IConsole> _console;
+static std::unique_ptr<BaseVideoFilter> _videoFilter;
 static std::vector<uint32_t> _videoFrameBuffer;
 
 static ConsoleMemoryInfo GetLibretroSaveRam()
@@ -301,7 +304,7 @@ static void logSgbDebugf(const char* fmt, ...)
 // Geometry tracking
 static bool _geometryDirty = false;
 static VideoConfig _lastVideoConfig = {};
-static NesConfig _lastNesConfig = {};
+static OverscanDimensions _lastOverscan = {};
 static uint32_t _lastReportedWidth = 256;
 static uint32_t _lastReportedHeight = 240;
 
@@ -371,13 +374,14 @@ static constexpr const char* MesenRandomizeMapperPowerOnState = "mesen_randomize
 static constexpr const char* MesenRandomizeCpuPpuAlignment = "mesen_randomize_cpu_ppu_alignment";
 static constexpr const char* MesenOverclock = "mesen_overclock";
 static constexpr const char* MesenOverclockType = "mesen_overclock_type";
-//static constexpr const char* MesenOverscanLeft = "mesen_overscan_left";
-//static constexpr const char* MesenOverscanRight = "mesen_overscan_right";
-//static constexpr const char* MesenOverscanTop = "mesen_overscan_up";
-//static constexpr const char* MesenOverscanBottom = "mesen_overscan_down";
+static constexpr const char* MesenOverscanLeft = "mesen_overscan_left";
+static constexpr const char* MesenOverscanRight = "mesen_overscan_right";
+static constexpr const char* MesenOverscanTop = "mesen_overscan_up";
+static constexpr const char* MesenOverscanBottom = "mesen_overscan_down";
 //static constexpr const char* MesenAspectRatio = "mesen_aspect_ratio";
 static constexpr const char* MesenRegion = "mesen_region";
 static constexpr const char* MesenRamState = "mesen_ramstate";
+static constexpr const char* MesenSortSavesBySystem = "mesen_sort_saves_by_system";
 static constexpr const char* MesenControllerTurboSpeed = "mesen_controllerturbospeed";
 static constexpr const char* MesenFdsAutoSelectDisk = "mesen_fdsautoinsertdisk";
 static constexpr const char* MesenFdsFastForwardLoad = "mesen_fdsfastforwardload";
@@ -465,6 +469,33 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 		return ConsoleType::Nes;
 	}
 
+	static string GetSaveSubfolderForGamePath(const string& gamePath)
+	{
+		string extension = FolderUtilities::GetExtension(gamePath);
+		if(extension == ".nes" || extension == ".fds" || extension == ".unf" || extension == ".unif") {
+			return "Mesen2-NES";
+		}
+		if(extension == ".sfc" || extension == ".smc") {
+			return "Mesen2-SNES";
+		}
+		if(extension == ".gb" || extension == ".gbc" || extension == ".gbx") {
+			return "Mesen2-Gameboy";
+		}
+		if(extension == ".gba") {
+			return "Mesen2-GBA";
+		}
+		if(extension == ".pce" || extension == ".sgx" || extension == ".cue" || extension == ".hes") {
+			return "Mesen2-PCEngine";
+		}
+		if(extension == ".sms" || extension == ".gg") {
+			return "Mesen2-SMS";
+		}
+		if(extension == ".ws" || extension == ".wsc") {
+			return "Mesen2-Wonderswan";
+		}
+		return "Mesen2";
+	}
+
 	static bool IsOptionVisibleForCurrentConsole(const char* key)
 	{
 		if(!key) {
@@ -475,11 +506,16 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 			return std::strcmp(key, option) == 0;
 		};
 
+		if(matches(MesenSortSavesBySystem)) {
+			return true;
+		}
+
 		if(consoleType == ConsoleType::Nes) {
 			return matches(MesenRegion) || matches(MesenRamState) || matches(MesenOverclock) || matches(MesenOverclockType) ||
 				matches(MesenFdsAutoSelectDisk) || matches(MesenFdsFastForwardLoad) || matches(MesenAllowInvalidInput) ||
 				matches(MesenRandomizeMapperPowerOnState) || matches(MesenRandomizeCpuPpuAlignment) || matches(MesenPalette) ||
-				matches(MesenNtscFilter) || matches(MesenEnablePalBorders) || matches(MesenFakeStereo) ||
+				matches(MesenNtscFilter) || matches(MesenOverscanLeft) || matches(MesenOverscanRight) ||
+				matches(MesenOverscanTop) || matches(MesenOverscanBottom) || matches(MesenEnablePalBorders) || matches(MesenFakeStereo) ||
 				matches(MesenMuteTriangleUltrasonic) || matches(MesenReduceDmcPopping) || matches(MesenSwapDutyCycle) ||
 				matches(MesenDisableNoiseModeFlag) || matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) ||
 				matches(MesenSpritesEnabled) || matches(MesenBackgroundEnabled) || matches(MesenDisableGameGenieBusConflicts) ||
@@ -487,7 +523,8 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 		}
 
 		if(consoleType == ConsoleType::Snes) {
-			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenSnesColorCorrection) ||
+			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenOverscanLeft) ||
+				matches(MesenOverscanRight) || matches(MesenOverscanTop) || matches(MesenOverscanBottom) || matches(MesenSnesColorCorrection) ||
 				matches(MesenGameboyModel) ||
 				matches(MesenSnesHighResBlendMode) || matches(MesenSnesDeinterlaceMode) || matches(MesenSnesHideBgLayer1) ||
 				matches(MesenSnesHideBgLayer2) || matches(MesenSnesHideBgLayer3) || matches(MesenSnesHideBgLayer4) ||
@@ -511,7 +548,9 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 		}
 
 		if(consoleType == ConsoleType::PcEngine) {
-			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenPceConsoleType) || matches(MesenPceCdRomType) ||
+			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenOverscanLeft) ||
+				matches(MesenOverscanRight) || matches(MesenOverscanTop) || matches(MesenOverscanBottom) ||
+				matches(MesenPceConsoleType) || matches(MesenPceCdRomType) ||
 				matches(MesenPceDisableSprites) || matches(MesenPceDisableSpritesVdc2) || matches(MesenPceDisableBackground) ||
 				matches(MesenPceDisableBackgroundVdc2) || matches(MesenPceRemoveSpriteLimit) ||
 				matches(MesenPceDisableFrameSkipping) || matches(MesenPceForceFixedResolution) ||
@@ -519,7 +558,9 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 		}
 
 		if(consoleType == ConsoleType::Sms) {
-			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenSmsUseSgPalette) || matches(MesenSmsGameGearBlendFrames) ||
+			return matches(MesenAudioSampleRate) || matches(MesenControllerTurboSpeed) || matches(MesenOverscanLeft) ||
+				matches(MesenOverscanRight) || matches(MesenOverscanTop) || matches(MesenOverscanBottom) ||
+				matches(MesenSmsUseSgPalette) || matches(MesenSmsGameGearBlendFrames) ||
 				matches(MesenSmsDisableSprites) || matches(MesenSmsDisableBackground) || matches(MesenSmsRemoveSpriteLimit) ||
 				matches(MesenSmsFmAudio);
 		}
@@ -540,10 +581,11 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 		}
 
 		static const char* keys[] = {
-			MesenRegion, MesenRamState, MesenOverclock, MesenOverclockType,
+			MesenRegion, MesenRamState, MesenSortSavesBySystem, MesenOverclock, MesenOverclockType,
 			MesenFdsAutoSelectDisk, MesenFdsFastForwardLoad,
 			MesenAllowInvalidInput, MesenRandomizeMapperPowerOnState, MesenRandomizeCpuPpuAlignment,
-			MesenPalette, MesenNtscFilter, MesenEnablePalBorders,
+			MesenPalette, MesenNtscFilter, MesenOverscanLeft, MesenOverscanRight,
+			MesenOverscanTop, MesenOverscanBottom, MesenEnablePalBorders,
 			MesenFakeStereo, MesenMuteTriangleUltrasonic, MesenReduceDmcPopping,
 			MesenSwapDutyCycle, MesenDisableNoiseModeFlag, MesenAudioSampleRate,
 			MesenControllerTurboSpeed, MesenSpritesEnabled, MesenBackgroundEnabled,
@@ -591,6 +633,8 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 
 	RETRO_API void retro_init()
 	{
+		_sortSavesInitialized = false;
+		_sortSavesBySystem = false;
 		_audioSampleRate = 44100;
 
 		struct retro_log_callback log;
@@ -657,6 +701,7 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 
 	RETRO_API void retro_deinit()
 	{
+		_videoFilter.reset();
 		if(_keyManager) _keyManager->SetSupportsInputBitmasks(false);
 	// Unregister the key manager from the global KeyManager to avoid a
 	// dangling pointer during emulator shutdown. KeyManager::RegisterKeyManager
@@ -711,6 +756,9 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 			{ MesenRamState, "System - RAM Power-On State (restart required)", "RAM Power-On State", "Default power-on state for RAM", NULL, "system",
 				{{ "All 0s (Default)", "All 0s" }, { "All 1s", "All 1s" }, { "Random Values", "Random" }, { NULL, NULL }},
 				"All 0s (Default)" },
+			{ MesenSortSavesBySystem, "System - Sort Saves by System", "Sort Saves by System", "Store saves in system-specific subfolders. Restart the core for changes to take effect; existing saves are not moved.", NULL, "system",
+				{{ "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL }},
+				"disabled" },
 			{ MesenOverclock, "System - Overclock", "Overclock", "Overclock the NES CPU", NULL, "system",
 				{{ "None", "None" }, { "Low", "Low" }, { "Medium", "Medium" }, { "High", "High" }, { "Very High", "Very High" }, { NULL, NULL }},
 				"None" },
@@ -735,27 +783,25 @@ uint32_t wavebeamPalette[0x40] { 0xFF6B6B6B, 0xFF001B88, 0xFF21009A, 0xFF40008C,
 
 			// Video category
 			{ MesenPalette, "Video - Palette", "Palette", "Select color palette", NULL, "video",
-			// TODO:FIXME RAW palette doesn't work
-				{{ "Default", "Default" }, { "Composite Direct (by FirebrandX)", }, { "Nes Classic", "NES Classic" }, { "Nestopia (RGB)", "Nestopia RGB" }, { "Original Hardware (by FirebrandX)", "Original Hardware" }, { "PVM Style (by FirebrandX)", "PVM Style" }, { "Sony CXA2025AS", "Sony CXA2025AS" }, { "Unsaturated v6 (by FirebrandX)", "Unsaturated v6" }, { "YUV v3 (by FirebrandX)", "YUV v3" }, { "Wavebeam (by nakedarthur)", "Wavebeam" }, { "Custom", "Custom" }, /*{ "Raw", "Raw" },*/ { NULL, NULL }},
+				{{ "Default", "Default" }, { "Composite Direct (by FirebrandX)", }, { "Nes Classic", "NES Classic" }, { "Nestopia (RGB)", "Nestopia RGB" }, { "Original Hardware (by FirebrandX)", "Original Hardware" }, { "PVM Style (by FirebrandX)", "PVM Style" }, { "Sony CXA2025AS", "Sony CXA2025AS" }, { "Unsaturated v6 (by FirebrandX)", "Unsaturated v6" }, { "YUV v3 (by FirebrandX)", "YUV v3" }, { "Wavebeam (by nakedarthur)", "Wavebeam" }, { "Custom", "Custom" }, { "Raw", "Raw" }, { NULL, NULL }},
 				"Default" },	
 			// TODO:FIXME the commented NTSC filters don't work	
 			{ MesenNtscFilter, "Video - NTSC Filter", "NTSC Filter", "NTSC video filter", NULL, "video",
 				{{ "Disabled", "Disabled" }, { "Composite (Blargg)", "Composite (Blargg)" }, /*{ "S-Video (Blargg)", "S-Video (Blargg)" }, { "RGB (Blargg)", "RGB (Blargg)" }, { "Monochrome (Blargg)", "Monochrome (Blargg)" }, { "Bisqwit 2x", "Bisqwit 2x" }, { "Bisqwit 4x", "Bisqwit 4x" }, { "Bisqwit 8x", "Bisqwit 8x" },*/ { NULL, NULL }},
 				"Disabled" },
-		   // TODO:FIXME overscan cropping and AR options don't work
-/*			{ MesenOverscanLeft, "Video - Overscan Left", "Overscan Left", "Left overscan", NULL, "video",
+			{ MesenOverscanLeft, "Video - Overscan Left", "Overscan Left", "Crop pixels from the left edge", NULL, "video",
 				{{ "None", "None" }, { "4px", "4px" }, { "8px", "8px" }, { "12px", "12px" }, { "16px", "16px" }, { NULL, NULL }},
 				"None" },
-			{ MesenOverscanRight, "Video - Overscan Right", "Overscan Right", "Right overscan", NULL, "video",
+			{ MesenOverscanRight, "Video - Overscan Right", "Overscan Right", "Crop pixels from the right edge", NULL, "video",
 				{{ "None", "None" }, { "4px", "4px" }, { "8px", "8px" }, { "12px", "12px" }, { "16px", "16px" }, { NULL, NULL }},
 				"None" },
-			{ MesenOverscanTop, "Video - Overscan Top", "Overscan Top", "Top overscan", NULL, "video",
+			{ MesenOverscanTop, "Video - Overscan Top", "Overscan Top", "Crop pixels from the top edge", NULL, "video",
 				{{ "None", "None" }, { "4px", "4px" }, { "8px", "8px" }, { "12px", "12px" }, { "16px", "16px" }, { NULL, NULL }},
 				"None" },
-			{ MesenOverscanBottom, "Video - Overscan Bottom", "Overscan Bottom", "Bottom overscan", NULL, "video",
+			{ MesenOverscanBottom, "Video - Overscan Bottom", "Overscan Bottom", "Crop pixels from the bottom edge", NULL, "video",
 				{{ "None", "None" }, { "4px", "4px" }, { "8px", "8px" }, { "12px", "12px" }, { "16px", "16px" }, { NULL, NULL }},
 				"None" },
-			{ MesenAspectRatio, "Video - Aspect Ratio", "Aspect Ratio", "Display aspect ratio", NULL, "video",
+/*			{ MesenAspectRatio, "Video - Aspect Ratio", "Aspect Ratio", "Display aspect ratio", NULL, "video",
 				{{ "Auto", "Auto" }, { "No Stretching", "No Stretching" }, { "NTSC", "NTSC" }, { "PAL", "PAL" }, { "4:3", "4:3" }, { "4:3 (Preserved)", "4:3 (Preserved)" }, { "16:9", "16:9" }, { "16:9 (Preserved)", "16:9 (Preserved)" }, { NULL, NULL }},
 				"Auto" },
 			{ MesenScreenRotation, "Video - Screen Rotation", "Screen Rotation", "Rotate screen display", NULL, "video",
@@ -1189,6 +1235,7 @@ void libretro_probe_inputs(const char* tag)
 	RETRO_API void retro_reset()
 	{
 		NesPanorama::Current().ResetHistory();
+		_videoFilter.reset();
 		// Reset signature changed — call parameterless Reset if available
 		_console->Reset();
 	}
@@ -1436,9 +1483,38 @@ void libretro_probe_inputs(const char* tag)
 		_lastReportedHeight = height;
 	}
 
+	static FrameInfo apply_raw_palette(
+		uint16_t* src,
+		uint32_t width,
+		uint32_t height,
+		OverscanDimensions overscan,
+		std::vector<uint32_t>& outBuffer)
+	{
+		uint32_t left = std::min(overscan.Left, width);
+		uint32_t right = std::min(overscan.Right, width - left);
+		uint32_t top = std::min(overscan.Top, height);
+		uint32_t bottom = std::min(overscan.Bottom, height - top);
+		uint32_t outputWidth = width - left - right;
+		uint32_t outputHeight = height - top - bottom;
+		outBuffer.resize((size_t)outputWidth * outputHeight);
+
+		size_t outputIndex = 0;
+		for(uint32_t y = top; y < height - bottom; ++y) {
+			for(uint32_t x = left; x < width - right; ++x) {
+				uint16_t color = src[(size_t)y * width + x] & 0x01FF;
+				uint32_t red = (color & 0x0F) * 255 / 15;
+				uint32_t green = ((color >> 4) & 0x03) * 255 / 3;
+				uint32_t blue = ((color >> 6) & 0x07) * 255 / 7;
+				outBuffer[outputIndex++] = (red << 16) | (green << 8) | blue;
+			}
+		}
+		return { outputWidth, outputHeight };
+	}
+
 	void update_settings()
 	{
 		mw_read_options();
+		_videoFilter.reset();
 		struct retro_variable var = { };
 		NesConfig nesCfg = _emu->GetSettings()->GetNesConfig();
 		SnesConfig snesCfg = _emu->GetSettings()->GetSnesConfig();
@@ -1718,6 +1794,7 @@ void libretro_probe_inputs(const char* tag)
 		
 		// Palette
 		if(readVariable(MesenPalette, var)) {
+			_videoFilterRaw = false;
 			string value = string(var.value);
 			if(value == "Default") {
 				_userRgbPalette.assign(std::begin(defaultPalette), std::end(defaultPalette));
@@ -1786,15 +1863,36 @@ void libretro_probe_inputs(const char* tag)
 				videoCfg.NtscScale = NtscBisqwitFilterScale::_8x;
 			}*/
 		}
-/*
 		// Overscan
-		nesCfg.NtscOverscan.Left = readOverscanValue(MesenOverscanLeft);
-		nesCfg.NtscOverscan.Right = readOverscanValue(MesenOverscanRight);
-		nesCfg.NtscOverscan.Top = readOverscanValue(MesenOverscanTop);
-		nesCfg.NtscOverscan.Bottom = readOverscanValue(MesenOverscanBottom);
-		// Use same overscan for PAL
-		nesCfg.PalOverscan = nesCfg.NtscOverscan;
+		OverscanDimensions overscanDimensions = {
+			readOverscanValue(MesenOverscanLeft),
+			readOverscanValue(MesenOverscanRight),
+			readOverscanValue(MesenOverscanTop),
+			readOverscanValue(MesenOverscanBottom)
+		};
+		switch(_emu->GetConsoleType()) {
+			case ConsoleType::Nes:
+				nesCfg.NtscOverscan = overscanDimensions;
+				nesCfg.PalOverscan = overscanDimensions;
+				break;
+			case ConsoleType::Snes:
+				snesCfg.Overscan = overscanDimensions;
+				break;
+			case ConsoleType::PcEngine:
+				pceCfg.Overscan = overscanDimensions;
+				break;
+			case ConsoleType::Sms:
+				smsCfg.NtscOverscan = overscanDimensions;
+				smsCfg.PalOverscan = overscanDimensions;
+				smsCfg.GameGearOverscan = overscanDimensions;
+				break;
+			case ConsoleType::Gameboy:
+			case ConsoleType::Gba:
+			case ConsoleType::Ws:
+				break;
+		}
 
+/*
 		// Aspect Ratio
 		if(readVariable(MesenAspectRatio, var)) {
 			_selectedAspectRatio = std::string(var.value ? var.value : "");
@@ -2011,14 +2109,11 @@ void libretro_probe_inputs(const char* tag)
 		bool videoFilterChanged = (_lastVideoConfig.VideoFilter != videoCfg.VideoFilter) ||
 			(_lastVideoConfig.NtscScale != videoCfg.NtscScale) ||
 			(_lastVideoConfig.ScreenRotation != videoCfg.ScreenRotation);
-		bool overscanChanged = (nesCfg.NtscOverscan.Left != _lastNesConfig.NtscOverscan.Left) ||
-			(nesCfg.NtscOverscan.Right != _lastNesConfig.NtscOverscan.Right) ||
-			(nesCfg.NtscOverscan.Top != _lastNesConfig.NtscOverscan.Top) ||
-			(nesCfg.NtscOverscan.Bottom != _lastNesConfig.NtscOverscan.Bottom) ||
-			(nesCfg.PalOverscan.Left != _lastNesConfig.PalOverscan.Left) ||
-			(nesCfg.PalOverscan.Right != _lastNesConfig.PalOverscan.Right) ||
-			(nesCfg.PalOverscan.Top != _lastNesConfig.PalOverscan.Top) ||
-			(nesCfg.PalOverscan.Bottom != _lastNesConfig.PalOverscan.Bottom);
+		OverscanDimensions overscan = _emu->GetSettings()->GetOverscan();
+		bool overscanChanged = (overscan.Left != _lastOverscan.Left) ||
+			(overscan.Right != _lastOverscan.Right) ||
+			(overscan.Top != _lastOverscan.Top) ||
+			(overscan.Bottom != _lastOverscan.Bottom);
 
 		if(videoFilterChanged || overscanChanged) {
 			_geometryDirty = true;
@@ -2029,7 +2124,7 @@ void libretro_probe_inputs(const char* tag)
 
 		// Save current settings for next comparison
 		_lastVideoConfig = videoCfg;
-		_lastNesConfig = nesCfg;
+		_lastOverscan = overscan;
 	}
 
 	RETRO_API void retro_run()
@@ -2083,15 +2178,34 @@ void libretro_probe_inputs(const char* tag)
 			PpuFrameInfo frame = _emu->GetPpuFrame();
 			// Check that we have a valid buffer with meaningful size (each system allocates differently)
 			if(_videoRefresh && frame.FrameBuffer && frame.FrameBufferSize > 0) {
-				// Create a temporary video filter (same pattern used by LuaApi)
-				std::unique_ptr<BaseVideoFilter> filter(_emu->GetVideoFilter());
-				FrameInfo baseSize = { frame.Width, frame.Height };
-				filter->SetBaseFrameInfo(baseSize);
-				FrameInfo outInfo = filter->SendFrame((uint16_t*)frame.FrameBuffer, _emu->GetFrameCount(), _emu->GetFrameCount() & 0x01, nullptr, false);
+				std::vector<uint32_t> rawFrameBuffer;
+				uint32_t* src = nullptr;
+				FrameInfo outInfo = { frame.Width, frame.Height };
+				size_t pixels = 0;
 
-				uint32_t* src = filter->GetOutputBuffer();
+				if(_videoFilterRaw && consoleIf->GetConsoleType() == ConsoleType::Nes) {
+					outInfo = apply_raw_palette(
+						(uint16_t*)frame.FrameBuffer,
+						frame.Width,
+						frame.Height,
+						_emu->GetSettings()->GetOverscan(),
+						rawFrameBuffer);
+					pixels = (size_t)outInfo.Width * outInfo.Height;
+					src = rawFrameBuffer.data();
+				} else {
+					if(!_videoFilter) {
+						_videoFilter.reset(_emu->GetVideoFilter());
+					}
+					FrameInfo baseSize = { frame.Width, frame.Height };
+					_videoFilter->SetBaseFrameInfo(baseSize);
+					RenderedFrame renderedFrame(frame.FrameBuffer, frame.Width, frame.Height, 1.0, frame.FrameCount);
+					outInfo = _videoFilter->SendFrame((uint16_t*)frame.FrameBuffer, frame.FrameCount, frame.FrameCount & 0x01, nullptr, true, renderedFrame);
+					src = _videoFilter->GetOutputBuffer();
+					pixels = (size_t)outInfo.Width * (size_t)outInfo.Height;
+				}
+
 				// Both paths require an unscaled NES frame.
-				if(src && consoleIf->GetConsoleType() == ConsoleType::Nes && (NesPanorama::Current().side || (MegaWide::IsGameSupported() && MegaWide::GetWidth() > 256))) {
+				if(src && !_videoFilterRaw && consoleIf->GetConsoleType() == ConsoleType::Nes && (NesPanorama::Current().side || (MegaWide::IsGameSupported() && MegaWide::GetWidth() > 256))) {
 					static std::vector<uint32_t> mwFrame;
 					uint32_t mwPalette[512];
 					NesConfig mwCfg = _emu->GetSettings()->GetNesConfig();
@@ -2103,11 +2217,11 @@ void libretro_probe_inputs(const char* tag)
 					if(composed) {
 						src = mwFrame.data();
 						outInfo.Width = mwWidth;
+						pixels = (size_t)outInfo.Width * (size_t)outInfo.Height;
 					}
 				}
 				// Ensure we have valid output before displaying
 				if(src) {
-					size_t pixels = (size_t)outInfo.Width * (size_t)outInfo.Height;
 					unsigned outW = outInfo.Width;
 					unsigned outH = outInfo.Height;
 
@@ -2116,7 +2230,7 @@ void libretro_probe_inputs(const char* tag)
 						outH = outInfo.Width;
 					}
 
-					// Keep callback data alive after the temporary video filter is destroyed.
+					// Keep callback data alive independently of the filter.
 					_videoFrameBuffer.resize((size_t)outW * outH);
 					if(_screenRotation == 180) {
 						for(size_t i = 0; i < pixels; ++i) {
@@ -2206,6 +2320,9 @@ void libretro_probe_inputs(const char* tag)
 			std::string in((const char*)data, size);
 			std::stringstream ss(in);
 			auto res = _emu->Deserialize(ss, SaveStateManager::FileFormatVersion, true);
+			if(res == DeserializeResult::Success) {
+				_videoFilter.reset();
+			}
 			return (res == DeserializeResult::Success);
 		} catch(...) {
 			return false;
@@ -2710,13 +2827,14 @@ void libretro_probe_inputs(const char* tag)
 
 	RETRO_API bool retro_load_game(const struct retro_game_info *game)
 	{
+		_videoFilter.reset();
 		logSgbDebugf("retro_load_game called: path=%s", game && game->path ? game->path : "(null)");
-		char *saveFolder;
-		char *systemFolder;
+		char *saveFolder = nullptr;
+		char *systemFolder = nullptr;
 		if(!env_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &systemFolder) || !systemFolder)
 			return false;
 
-		if(!env_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saveFolder)) {
+		if(!env_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &saveFolder) || !saveFolder) {
 			logMessage(RETRO_LOG_ERROR, "Could not find save directory.\n");
 		}
 
@@ -2726,25 +2844,6 @@ void libretro_probe_inputs(const char* tag)
 			return false;
 		}
 
-		//Expect the following structure:
-		// /system/disksys.rom
-		// /system/HdPacks/*
-		// /system/<BIOS files>
-		// /saves/*.sav
-		FolderUtilities::SetHomeFolder(systemFolder);
-		// SetFolderOverrides signature expects 4 strings (save, savestate, screenshot, firmware).
-		// Point firmware lookups at the system directory root.
-		FolderUtilities::SetFolderOverrides(saveFolder, std::string(""), std::string(""), string(systemFolder));
-		update_settings();
-
-		// Controller/Settings API changed; skip initial controller setup here
-		//Plug in 2 standard controllers by default, game database will switch the controller types for recognized games
-/*		_console->GetSettings()->SetMasterVolume(10.0);
-		_console->GetSettings()->SetControllerType(0, ControllerType::StandardController);
-		_console->GetSettings()->SetControllerType(1, ControllerType::StandardController);
-		_console->GetSettings()->SetControllerType(2, ControllerType::None);
-		_console->GetSettings()->SetControllerType(3, ControllerType::None);
-*/
 		// Attempt to fetch extended game info
 		const struct retro_game_info_ext *gameExt = NULL;
 		const void *gameData = NULL;
@@ -2779,6 +2878,37 @@ void libretro_probe_inputs(const char* tag)
 			// struct
 			gamePath = game->path;
 		}
+
+		// Expect the following structure:
+		// /system/disksys.rom
+		// /system/HdPacks/*
+		// /system/<BIOS files>
+		// /saves/<save files> (or /saves/Mesen2-*/<save files> when sorted)
+		if(_emu->GetConsole()) {
+			logMessage(RETRO_LOG_ERROR, "Cannot load content while another game is loaded.\n");
+			return false;
+		}
+		FolderUtilities::SetHomeFolder(systemFolder);
+		string saveFolderOverride = saveFolder ? string(saveFolder) : string();
+		if(!_sortSavesInitialized) {
+			retro_variable sortSaves = {};
+			_sortSavesBySystem = readVariable(MesenSortSavesBySystem, sortSaves) && std::strcmp(sortSaves.value, "enabled") == 0;
+			_sortSavesInitialized = true;
+		}
+		if(!saveFolderOverride.empty() && _sortSavesBySystem) {
+			saveFolderOverride = FolderUtilities::CombinePath(saveFolderOverride, GetSaveSubfolderForGamePath(gamePath));
+		}
+		FolderUtilities::SetFolderOverrides(saveFolderOverride, std::string(""), std::string(""), string(systemFolder));
+		update_settings();
+
+		// Controller/Settings API changed; skip initial controller setup here
+		//Plug in 2 standard controllers by default, game database will switch the controller types for recognized games
+/*		_console->GetSettings()->SetMasterVolume(10.0);
+		_console->GetSettings()->SetControllerType(0, ControllerType::StandardController);
+		_console->GetSettings()->SetControllerType(1, ControllerType::StandardController);
+		_console->GetSettings()->SetControllerType(2, ControllerType::None);
+		_console->GetSettings()->SetControllerType(3, ControllerType::None);
+*/
 
 /*		// Load content
 		VirtualFile romData(gameData, gameSize, gamePath);
@@ -2871,32 +3001,15 @@ void libretro_probe_inputs(const char* tag)
 			_console = consoleIf;
 			mw_apply();
 
-			// Disable frame blending for libretro - we want raw frames
-			// Post-processing should happen in the frontend
+			// Loading may initialize console-specific settings after the pre-load option pass.
+			update_settings();
+
 			ConsoleType type = _console->GetConsoleType();
 			switch(type) {
 				case ConsoleType::Snes: {
 					SnesConfig cfg = _emu->GetSettings()->GetSnesConfig();
 					cfg.HighResBlendMode = SnesHighResBlendMode::None;
 					_emu->GetSettings()->SetSnesConfig(cfg);
-					break;
-				}
-				case ConsoleType::Gameboy: {
-					GameboyConfig cfg = _emu->GetSettings()->GetGameboyConfig();
-					cfg.BlendFrames = false;
-					_emu->GetSettings()->SetGameboyConfig(cfg);
-					break;
-				}
-				case ConsoleType::Gba: {
-					GbaConfig cfg = _emu->GetSettings()->GetGbaConfig();
-					cfg.BlendFrames = false;
-					_emu->GetSettings()->SetGbaConfig(cfg);
-					break;
-				}
-				case ConsoleType::Sms: {
-					SmsConfig cfg = _emu->GetSettings()->GetSmsConfig();
-					cfg.GgBlendFrames = false;
-					_emu->GetSettings()->SetSmsConfig(cfg);
 					break;
 				}
 				case ConsoleType::PcEngine: {
@@ -3248,6 +3361,14 @@ void libretro_probe_inputs(const char* tag)
 
 	RETRO_API void retro_unload_game()
 	{
+		if(_emu && _emu->GetConsole()) {
+			_emu->Stop(false, true);
+			_console.reset();
+			if(_keyManager) {
+				_keyManager->SetConsole(nullptr);
+			}
+		}
+		_videoFilter.reset();
 		NesPanorama::Current().Configure(0);
 		_mwLastWidth = 0;
 		_mwLastAspect = 0;
